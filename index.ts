@@ -773,6 +773,27 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
+		// Local patch (2026-12-07): /new from Telegram. Pi fires session_shutdown
+		// for the old extension instance, then session_start (reason "new") for the
+		// replacement; the auto-connect patch above re-establishes the bridge there.
+		if (lower === "/new") {
+			if (!ctx.isIdle()) {
+				await sendTextReply(firstMessage.chat.id, firstMessage.message_id, "Cannot start a new session while pi is busy. Send \"stop\" first.");
+				return;
+			}
+			await sendTextReply(firstMessage.chat.id, firstMessage.message_id, "Starting a new session\u2026");
+			try {
+				// Event ctx has no newSession (command-context only): dispatch the
+				// wrapper command above, which receives a command ctx. Prompt dispatch
+				// runs extension commands immediately with expandPromptTemplates.
+				pi.sendUserMessage("/tg-new-session", { expandPromptTemplates: true });
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				await sendTextReply(firstMessage.chat.id, firstMessage.message_id, `New session failed: ${message}`);
+			}
+			return;
+		}
+
 		if (lower === "/status") {
 			let totalInput = 0;
 			let totalOutput = 0;
@@ -824,7 +845,7 @@ export default function (pi: ExtensionAPI) {
 			await sendTextReply(
 				firstMessage.chat.id,
 				firstMessage.message_id,
-				`Send me a message and I will forward it to pi. Commands: /status, /compact, stop.`,
+				`Send me a message and I will forward it to pi. Commands: /status, /compact, /new, stop.`,
 			);
 			if (config.allowedUserId === undefined && firstMessage.from) {
 				config.allowedUserId = firstMessage.from.id;
@@ -1020,10 +1041,30 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	// Local patch (2026-12-07): wrapper so Telegram /new can start a fresh session.
+	// Command handlers receive a command ctx, which (unlike event ctx) has newSession.
+	pi.registerCommand("tg-new-session", {
+		description: "Start a new session (bridge internal)",
+		handler: async (_args, ctx) => {
+			await ctx.newSession();
+		},
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
 		config = await readConfig();
 		await mkdir(TEMP_DIR, { recursive: true });
 		updateStatus(ctx);
+		// Local patch (2026-12-07): auto-connect when configured, so headless
+		// resident sessions (systemd/tmux) pick the bridge up without /telegram-connect.
+		if (config.botToken && config.allowedUserId !== undefined && !pollingPromise) {
+			try {
+				await startPolling(ctx);
+			} catch (err) {
+				updateStatus(ctx, err instanceof Error ? err.message : String(err));
+				return;
+			}
+			updateStatus(ctx);
+		}
 	});
 
 	pi.on("session_shutdown", async (_event, _ctx) => {
