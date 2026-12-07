@@ -892,10 +892,21 @@ export default function (pi: ExtensionAPI) {
 		preserveQueuedTurnsAsHistory = false;
 		const turn = await createTelegramTurn(messages, historyTurns);
 		queuedTelegramTurns.push(turn);
-		if (ctx.isIdle()) {
+		if (ctx.isIdle() && !activeTelegramTurn) {
 			startTypingLoop(ctx, turn.chatId);
 			updateStatus(ctx);
 			pi.sendUserMessage(turn.content);
+		} else {
+			// Local patch (2026-12-07): acknowledge queued messages. Previously a
+			// message sent mid-turn was queued silently, which felt to the user like
+			// the app had blocked input — no reply, no confirmation of anything.
+			const position = queuedTelegramTurns.length;
+			await sendTextReply(
+				firstMessage.chat.id,
+				firstMessage.message_id,
+				`Queued (position ${position}) — will process after the current reply. Send "stop" to abort the current turn.`,
+			);
+			updateStatus(ctx);
 		}
 	}
 
