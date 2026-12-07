@@ -20,6 +20,11 @@ interface TelegramApiResponse<T> {
 	result?: T;
 	description?: string;
 	error_code?: number;
+	parameters?: { retry_after?: number };
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 interface TelegramUser {
@@ -331,23 +336,51 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.setStatus("telegram", `${label} ${theme.fg("success", "connected")}`);
 	}
 
+	// Local patch (2026-12-07): retry transient Telegram API failures. Without
+	// this, a single 429 or network blip on the FINAL sendMessage silently loses
+	// the whole reply (pi swallows event-handler errors): the user just sees the
+	// typing indicator stop and no message ever arrives.
 	async function callTelegram<TResponse>(
 		method: string,
 		body: Record<string, unknown>,
 		options?: { signal?: AbortSignal },
 	): Promise<TResponse> {
 		if (!config.botToken) throw new Error("Telegram bot token is not configured");
-		const response = await fetch(`https://api.telegram.org/bot${config.botToken}/${method}`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify(body),
-			signal: options?.signal,
-		});
-			const data = (await response.json()) as TelegramApiResponse<TResponse>;
-		if (!data.ok || data.result === undefined) {
-			throw new Error(data.description || `Telegram API ${method} failed`);
+		const maxAttempts = 4;
+		let lastError: unknown;
+		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+			try {
+				const response = await fetch(`https://api.telegram.org/bot${config.botToken}/${method}`, {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify(body),
+					signal: options?.signal,
+				});
+				const data = (await response.json()) as TelegramApiResponse<TResponse>;
+				if (data.ok && data.result !== undefined) {
+					return data.result;
+				}
+				const retryAfterMs =
+					data.error_code === 429 && typeof data.parameters?.retry_after === "number"
+						? data.parameters.retry_after * 1000
+						: undefined;
+				const retryable = data.error_code === 429 || data.error_code === undefined || response.status >= 500;
+				if (retryable && attempt < maxAttempts) {
+					lastError = new Error(data.description || `Telegram API ${method} failed`);
+					await sleep(retryAfterMs ?? 500 * attempt);
+					continue;
+				}
+				throw new Error(data.description || `Telegram API ${method} failed`);
+			} catch (error) {
+				if (options?.signal?.aborted) throw error;
+				lastError = error;
+				if (attempt < maxAttempts) {
+					await sleep(500 * attempt);
+					continue;
+				}
+			}
 		}
-		return data.result;
+		throw lastError instanceof Error ? lastError : new Error(String(lastError));
 	}
 
 	async function callTelegramMultipart<TResponse>(
@@ -1104,10 +1137,17 @@ export default function (pi: ExtensionAPI) {
 		updateStatus(ctx);
 	});
 
-	pi.on("message_start", async (event, _ctx) => {
+	pi.on("message_start", async (event, ctx) => {
 		if (!activeTelegramTurn || !isAssistantMessage(event.message)) return;
 		if (previewState && (previewState.pendingText.trim().length > 0 || previewState.lastSentText.trim().length > 0)) {
-			await finalizePreview(activeTelegramTurn.chatId);
+			// Local patch (2026-12-07): don't let a failed finalize of the previous
+			// message block (or corrupt) the new message's preview state.
+			try {
+				await finalizePreview(activeTelegramTurn.chatId);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				updateStatus(ctx, `finalize failed: ${message}`);
+			}
 		}
 		previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", pendingText: "", lastSentText: "" };
 	});
@@ -1145,17 +1185,31 @@ export default function (pi: ExtensionAPI) {
 			previewState.pendingText = finalText ?? previewState.pendingText;
 		}
 
-		if (finalText && finalText.length <= MAX_MESSAGE_LENGTH) {
-			const finalized = await finalizePreview(turn.chatId);
-			if (!finalized && turn.queuedAttachments.length > 0 && !finalText) {
-				await sendTextReply(turn.chatId, turn.replyToMessageId, "Attached requested file(s).");
+		// Local patch (2026-12-07): never lose the final reply. If delivery fails
+		// despite callTelegram retries, say so in chat instead of vanishing.
+		try {
+			if (finalText && finalText.length <= MAX_MESSAGE_LENGTH) {
+				const finalized = await finalizePreview(turn.chatId);
+				if (!finalized && turn.queuedAttachments.length > 0 && !finalText) {
+					await sendTextReply(turn.chatId, turn.replyToMessageId, "Attached requested file(s).");
+				}
+			} else {
+				await clearPreview(turn.chatId);
+				if (finalText) {
+					await sendTextReply(turn.chatId, turn.replyToMessageId, finalText);
+				} else if (turn.queuedAttachments.length > 0) {
+					await sendTextReply(turn.chatId, turn.replyToMessageId, "Attached requested file(s).");
+				}
 			}
-		} else {
-			await clearPreview(turn.chatId);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			updateStatus(ctx, `reply delivery failed: ${message}`);
 			if (finalText) {
-				await sendTextReply(turn.chatId, turn.replyToMessageId, finalText);
-			} else if (turn.queuedAttachments.length > 0) {
-				await sendTextReply(turn.chatId, turn.replyToMessageId, "Attached requested file(s).");
+				try {
+					await sendTextReply(turn.chatId, turn.replyToMessageId, finalText);
+				} catch {
+					// Last resort failed too; nothing more we can do from here.
+				}
 			}
 		}
 
