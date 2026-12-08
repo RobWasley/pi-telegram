@@ -164,6 +164,8 @@ const MAX_ATTACHMENTS_PER_TURN = 10;
 const PREVIEW_THROTTLE_MS = 750;
 const TELEGRAM_DRAFT_ID_MAX = 2_147_483_647;
 const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
+// Telegram keeps the "typing…" indicator up for ~5s after each sendChatAction.
+const TYPING_ACTION_TTL_MS = 5000;
 
 const SYSTEM_PROMPT_SUFFIX = `
 
@@ -296,6 +298,7 @@ export default function (pi: ExtensionAPI) {
 	let queuedTelegramTurns: PendingTelegramTurn[] = [];
 	let activeTelegramTurn: ActiveTelegramTurn | undefined;
 	let typingInterval: ReturnType<typeof setInterval> | undefined;
+	let lastTypingPingAt = 0;
 	let currentAbort: (() => void) | undefined;
 	let preserveQueuedTurnsAsHistory = false;
 	let setupInProgress = false;
@@ -427,6 +430,7 @@ export default function (pi: ExtensionAPI) {
 		if (typingInterval || targetChatId === undefined) return;
 
 		const sendTyping = async (): Promise<void> => {
+			lastTypingPingAt = Date.now();
 			try {
 				await callTelegram("sendChatAction", { chat_id: targetChatId, action: "typing" });
 			} catch (error) {
@@ -445,6 +449,16 @@ export default function (pi: ExtensionAPI) {
 		if (!typingInterval) return;
 		clearInterval(typingInterval);
 		typingInterval = undefined;
+	}
+
+	// Local patch (2026-12-08): Telegram shows "typing…" for ~5s after the last
+	// sendChatAction ping. Stopping the loop alone leaves the three dots lingering
+	// over the just-delivered final reply, so wait out the indicator's TTL first.
+	async function waitForTypingIndicatorToExpire(): Promise<void> {
+		const remaining = TYPING_ACTION_TTL_MS - (Date.now() - lastTypingPingAt);
+		if (remaining > 0) {
+			await new Promise((resolve) => setTimeout(resolve, remaining));
+		}
 	}
 
 	function isAssistantMessage(message: AgentMessage): boolean {
@@ -1179,6 +1193,11 @@ export default function (pi: ExtensionAPI) {
 		activeTelegramTurn = undefined;
 		updateStatus(ctx);
 		if (!turn) return;
+		if (queuedTelegramTurns.length === 0) {
+			// Let the "typing…" indicator expire before the final reply lands, so
+			// it doesn't appear as if the agent is still working afterwards.
+			await waitForTypingIndicatorToExpire();
+		}
 
 		const assistant = extractAssistantText(event.messages);
 		if (assistant.stopReason === "aborted") {
