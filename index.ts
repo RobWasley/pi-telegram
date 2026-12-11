@@ -268,6 +268,10 @@ const TYPING_ACTION_TTL_MS = 5000;
 // Small buffer on top of the TTL, covering clients that render the indicator a
 // touch longer than ~5s. Set to 0 if you'd rather have replies a hair faster.
 const TYPING_INDICATOR_MARGIN_MS = 300;
+// Local patch: reaction status on the received message — 👀 while pi works on
+// it, 👍 once the reply has been delivered.
+const REACTION_EYES = "👀";
+const REACTION_THUMBS_UP = "👍";
 
 const SYSTEM_PROMPT_SUFFIX = `
 
@@ -679,6 +683,22 @@ export default function (pi: ExtensionAPI) {
 			return false;
 		}
 		return true;
+	}
+
+	// Local patch: reaction status on the received message (setMessageReaction).
+	// Best effort only — a failed reaction must never affect message flow. An
+	// empty emoji list clears the bot's reaction.
+	async function setReaction(chatId: number, messageId: number, emoji?: string): Promise<void> {
+		try {
+			await callTelegram("setMessageReaction", {
+				chat_id: chatId,
+				message_id: messageId,
+				reaction: emoji ? [{ type: "emoji", emoji }] : [],
+				is_big: false,
+			});
+		} catch {
+			// ignore
+		}
 	}
 
 	function getMessageText(message: AgentMessage): string {
@@ -1135,6 +1155,9 @@ export default function (pi: ExtensionAPI) {
 		preserveQueuedTurnsAsHistory = false;
 		const turn = await createTelegramTurn(messages, historyTurns);
 		queuedTelegramTurns.push(turn);
+		// Local patch: 👀 on the received message while pi works on it (immediately
+		// or from the queue). Fire-and-forget so dispatch isn't delayed.
+		void setReaction(firstMessage.chat.id, firstMessage.message_id, REACTION_EYES);
 		if (ctx.isIdle() && !activeTelegramTurn) {
 			startTypingLoop(ctx, turn.chatId);
 			updateStatus(ctx);
@@ -1464,11 +1487,16 @@ export default function (pi: ExtensionAPI) {
 		const assistant = extractAssistantText(event.messages);
 		if (assistant.stopReason === "aborted") {
 			await clearPreview(turn.chatId);
+			// Local patch: don't leave a stale 👀 on a turn that was stopped.
+			await setReaction(turn.chatId, turn.replyToMessageId);
 			return;
 		}
 		if (assistant.stopReason === "error") {
 			await clearPreview(turn.chatId);
 			await sendTextReply(turn.chatId, turn.replyToMessageId, assistant.errorMessage || "Telegram bridge: pi failed while processing the request.");
+			// Local patch: the error reply landed; clear 👀 rather than leave it
+			// looking like the turn is still in progress.
+			await setReaction(turn.chatId, turn.replyToMessageId);
 			// Local patch: don't strand queued messages after a failed turn — try the
 			// next one so the queue drains instead of hanging forever.
 			if (queuedTelegramTurns.length > 0 && !preserveQueuedTurnsAsHistory) {
@@ -1498,6 +1526,8 @@ export default function (pi: ExtensionAPI) {
 					await sendTextReply(turn.chatId, turn.replyToMessageId, "Attached requested file(s).");
 				}
 			}
+			// Local patch: 👍 on the received message now that the reply delivered.
+			await setReaction(turn.chatId, turn.replyToMessageId, REACTION_THUMBS_UP);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			updateStatus(ctx, `reply delivery failed: ${message}`);

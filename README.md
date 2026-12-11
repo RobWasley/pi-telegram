@@ -131,6 +131,7 @@ The extension streams assistant text previews back to Telegram while pi is gener
 
 - Only one pi session should be connected to the bot at a time (a second session triggers a 409 conflict, which the bridge now reports and stops polling on)
 - Replies quote-reply your message (only the first chunk of a multi-part reply, to keep it quiet)
+- Reaction status on your message: 👀 when it's received and being worked on, 👍 when the reply is delivered (cleared on abort/error)
 - Long replies are split below Telegram's 4096 character limit, at paragraph boundaries and never inside fenced code blocks
 - Inbound attachments are kept for 7 days, then swept on session start
 - Edited Telegram messages are ignored; unauthorised senders get silence, not a reply
@@ -153,6 +154,7 @@ The extension streams assistant text previews back to Telegram while pi is gener
 - `/new` and `/compact` abort an active turn and proceed instead of refusing while busy
 - Edited messages ignored; unauthorised senders silently dropped; no auto-pairing via `/help`
 - 7-day retention sweep for inbound attachments
+- 👀/👍 reaction status on received messages via `setMessageReaction`
 - Streaming uses `editMessageText` only. The old `sendMessageDraft` path was removed: its draft was never properly cleared (it passed a non-existent `draft_id` and "cleared" with an empty draft), which left a "…" bubble under delivered replies. The streamed message is also now quote-reply threaded, and long (>4096) replies no longer leave a truncated fragment behind
 
 ## License
