@@ -268,6 +268,9 @@ async function sweepTempDirectory(): Promise<void> {
 }
 // Telegram keeps the "typing…" indicator up for ~5s after each sendChatAction.
 const TYPING_ACTION_TTL_MS = 5000;
+// Small buffer on top of the TTL, covering clients that render the indicator a
+// touch longer than ~5s. Set to 0 if you'd rather have replies a hair faster.
+const TYPING_INDICATOR_MARGIN_MS = 300;
 
 const SYSTEM_PROMPT_SUFFIX = `
 
@@ -418,6 +421,9 @@ export default function (pi: ExtensionAPI) {
 	let activeTelegramTurn: ActiveTelegramTurn | undefined;
 	let typingInterval: ReturnType<typeof setInterval> | undefined;
 	let lastTypingPingAt = 0;
+	// The most recent in-flight sendChatAction, so the end-of-turn wait can await
+	// it and measure the indicator from when Telegram actually received it.
+	let typingPingInFlight: Promise<void> | undefined;
 	let currentAbort: (() => void) | undefined;
 	let preserveQueuedTurnsAsHistory = false;
 	let setupInProgress = false;
@@ -603,19 +609,23 @@ export default function (pi: ExtensionAPI) {
 		if (typingInterval || targetChatId === undefined) return;
 
 		const sendTyping = async (): Promise<void> => {
-			lastTypingPingAt = Date.now();
 			try {
 				await callTelegram("sendChatAction", { chat_id: targetChatId, action: "typing" });
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				updateStatus(ctx, `typing failed: ${message}`);
 			}
+			// Timestamp only once the ping is confirmed delivered — that's when
+			// Telegram starts showing the indicator. Timestamping at send time let
+			// network latency (e.g. over the VPN) make "…" linger after the reply.
+			lastTypingPingAt = Date.now();
 		};
 
-		void sendTyping();
-		typingInterval = setInterval(() => {
-			void sendTyping();
-		}, 4000);
+		const ping = (): void => {
+			typingPingInFlight = sendTyping();
+		};
+		ping();
+		typingInterval = setInterval(ping, 4000);
 	}
 
 	function stopTypingLoop(): void {
@@ -628,7 +638,11 @@ export default function (pi: ExtensionAPI) {
 	// sendChatAction ping. Stopping the loop alone leaves the three dots lingering
 	// over the just-delivered final reply, so wait out the indicator's TTL first.
 	async function waitForTypingIndicatorToExpire(): Promise<void> {
-		const remaining = TYPING_ACTION_TTL_MS - (Date.now() - lastTypingPingAt);
+		// Await any in-flight ping first so we measure the indicator's remaining
+		// lifetime from when Telegram received it, not when we sent it.
+		await typingPingInFlight;
+		typingPingInFlight = undefined;
+		const remaining = TYPING_ACTION_TTL_MS + TYPING_INDICATOR_MARGIN_MS - (Date.now() - lastTypingPingAt);
 		if (remaining > 0) {
 			await new Promise((resolve) => setTimeout(resolve, remaining));
 		}
