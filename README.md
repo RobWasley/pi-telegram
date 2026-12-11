@@ -155,6 +155,7 @@ The extension streams assistant text previews back to Telegram while pi is gener
 - Edited messages ignored; unauthorised senders silently dropped; no auto-pairing via `/help`
 - 7-day retention sweep for inbound attachments
 - 👀/👍 reaction status on received messages via `setMessageReaction`
+- `/context` command: focused context-window usage (tokens / window / percent / remaining) from pi's `getContextUsage()`
 - Streaming uses `editMessageText` only. The old `sendMessageDraft` path was removed: its draft was never properly cleared (it passed a non-existent `draft_id` and "cleared" with an empty draft), which left a "…" bubble under delivered replies. The streamed message is also now quote-reply threaded, and long (>4096) replies no longer leave a truncated fragment behind
 
 ## License
