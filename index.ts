@@ -27,6 +27,57 @@ function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+class TelegramApiError extends Error {
+	readonly errorCode?: number;
+	readonly httpStatus?: number;
+	constructor(message: string, errorCode?: number, httpStatus?: number) {
+		super(message);
+		this.name = "TelegramApiError";
+		this.errorCode = errorCode;
+		this.httpStatus = httpStatus;
+	}
+}
+
+function isTelegramBadRequest(error: unknown): boolean {
+	return error instanceof TelegramApiError && (error.errorCode === 400 || error.httpStatus === 400);
+}
+
+function escapeTelegramHtml(text: string): string {
+	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+// Convert common markdown to Telegram's HTML subset. Conservative by design:
+// anything it doesn't recognise is left as escaped plain text.
+function toTelegramHtml(markdown: string): string {
+	const fenced: string[] = [];
+	let text = markdown.replace(/```([^\n`]*)\n?([\s\S]*?)(?:```|$)/g, (_m, lang: string, code: string) => {
+		const language = lang.trim().replace(/[^a-zA-Z0-9_-]/g, "");
+		const cls = language ? ` class="language-${language}"` : "";
+		fenced.push(`<pre><code${cls}>${escapeTelegramHtml(code.replace(/\n$/, ""))}</code></pre>`);
+		return `\u0000${fenced.length - 1}\u0000`;
+	});
+	text = escapeTelegramHtml(text);
+	// Inline code (contents already escaped above)
+	text = text.replace(/`([^`\n]+)`/g, (_m, code: string) => `<code>${code}</code>`);
+	// Links
+	text = text.replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, label: string, url: string) => `<a href="${url}">${label}</a>`);
+	// Headings → bold (Telegram HTML has no heading tags)
+	text = text.replace(/^#{1,6}\s+(.+)$/gm, (_m, heading: string) => `<b>${heading}</b>`);
+	// Bold
+	text = text.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+	text = text.replace(/__([^_\n]+)__/g, "<b>$1</b>");
+	// Italic (word-boundary guards so snake_case isn't mangled)
+	text = text.replace(/(?<![\w*])\*([^*\n]+)\*(?![\w*])/g, "<i>$1</i>");
+	text = text.replace(/(?<![\w_])_([^_\n]+)_(?!\w)/g, "<i>$1</i>");
+	// Strikethrough
+	text = text.replace(/~~([^~\n]+)~~/g, "<s>$1</s>");
+	// Blockquotes ("&gt;" because escaping already ran)
+	text = text.replace(/^&gt;\s?(.*)$/gm, "<blockquote>$1</blockquote>");
+	// Restore fenced code blocks
+	text = text.replace(/\u0000(\d+)\u0000/g, (_m, index: string) => fenced[Number(index)]);
+	return text;
+}
+
 interface TelegramUser {
 	id: number;
 	is_bot: boolean;
@@ -219,32 +270,45 @@ function formatTokens(count: number): string {
 	return `${Math.round(count / 1000000)}M`;
 }
 
-function chunkParagraphs(text: string): string[] {
-	if (text.length <= MAX_MESSAGE_LENGTH) return [text];
+const FENCE_LINE = /^\s*```/;
 
+// Split long text into Telegram-sized chunks at paragraph boundaries, never
+// inside a fenced code block, and never mid-line unless a single line exceeds
+// the limit.
+function chunkTelegramText(text: string): string[] {
 	const normalized = text.replace(/\r\n/g, "\n");
-	const paragraphs = normalized.split(/\n\n+/);
-	const chunks: string[] = [];
+	if (normalized.length <= MAX_MESSAGE_LENGTH) return [normalized];
+
+	const lines = normalized.split("\n");
+	const blocks: string[] = [];
 	let current = "";
+	let inFence = false;
+	for (const line of lines) {
+		const isFence = FENCE_LINE.test(line);
+		if (!inFence && line.trim().length === 0) {
+			if (current.length > 0) {
+				blocks.push(current);
+				current = "";
+			}
+			continue;
+		}
+		current = current.length > 0 ? `${current}\n${line}` : line;
+		if (isFence) inFence = !inFence;
+	}
+	if (current.length > 0) blocks.push(current);
 
-	const flushCurrent = (): void => {
-		if (current.trim().length > 0) chunks.push(current);
-		current = "";
-	};
-
-	const splitLongBlock = (block: string): string[] => {
+	const splitOversizedBlock = (block: string): string[] => {
 		if (block.length <= MAX_MESSAGE_LENGTH) return [block];
-		const lines = block.split("\n");
-		const lineChunks: string[] = [];
+		const parts: string[] = [];
 		let lineCurrent = "";
-		for (const line of lines) {
+		for (const line of block.split("\n")) {
 			const candidate = lineCurrent.length === 0 ? line : `${lineCurrent}\n${line}`;
 			if (candidate.length <= MAX_MESSAGE_LENGTH) {
 				lineCurrent = candidate;
 				continue;
 			}
 			if (lineCurrent.length > 0) {
-				lineChunks.push(lineCurrent);
+				parts.push(lineCurrent);
 				lineCurrent = "";
 			}
 			if (line.length <= MAX_MESSAGE_LENGTH) {
@@ -252,27 +316,31 @@ function chunkParagraphs(text: string): string[] {
 				continue;
 			}
 			for (let i = 0; i < line.length; i += MAX_MESSAGE_LENGTH) {
-				lineChunks.push(line.slice(i, i + MAX_MESSAGE_LENGTH));
+				parts.push(line.slice(i, i + MAX_MESSAGE_LENGTH));
 			}
 		}
-		if (lineCurrent.length > 0) lineChunks.push(lineCurrent);
-		return lineChunks;
+		if (lineCurrent.length > 0) parts.push(lineCurrent);
+		return parts;
 	};
 
-	for (const paragraph of paragraphs) {
-		if (paragraph.length === 0) continue;
-		const parts = splitLongBlock(paragraph);
-		for (const part of parts) {
-			const candidate = current.length === 0 ? part : `${current}\n\n${part}`;
+	const chunks: string[] = [];
+	let chunk = "";
+	const flushChunk = (): void => {
+		if (chunk.trim().length > 0) chunks.push(chunk);
+		chunk = "";
+	};
+	for (const block of blocks) {
+		for (const part of splitOversizedBlock(block)) {
+			const candidate = chunk.length === 0 ? part : `${chunk}\n\n${part}`;
 			if (candidate.length <= MAX_MESSAGE_LENGTH) {
-				current = candidate;
+				chunk = candidate;
 			} else {
-				flushCurrent();
-				current = part;
+				flushChunk();
+				chunk = part;
 			}
 		}
 	}
-	flushCurrent();
+	flushChunk();
 	return chunks;
 }
 
@@ -304,6 +372,9 @@ export default function (pi: ExtensionAPI) {
 	let setupInProgress = false;
 	let previewState: TelegramPreviewState | undefined;
 	let draftSupport: "unknown" | "supported" | "unsupported" = "unknown";
+	// Local patch: render markdown as Telegram HTML; set false permanently after
+	// the API rejects our HTML once (400) and fall back to plain text.
+	let htmlParsing = true;
 	let nextDraftId = 0;
 	const mediaGroups = new Map<string, TelegramMediaGroupState>();
 
@@ -369,11 +440,11 @@ export default function (pi: ExtensionAPI) {
 						: undefined;
 				const retryable = data.error_code === 429 || data.error_code === undefined || response.status >= 500;
 				if (retryable && attempt < maxAttempts) {
-					lastError = new Error(data.description || `Telegram API ${method} failed`);
+					lastError = new TelegramApiError(data.description || `Telegram API ${method} failed`, data.error_code, response.status);
 					await sleep(retryAfterMs ?? 500 * attempt);
 					continue;
 				}
-				throw new Error(data.description || `Telegram API ${method} failed`);
+				throw new TelegramApiError(data.description || `Telegram API ${method} failed`, data.error_code, response.status);
 			} catch (error) {
 				if (options?.signal?.aborted) throw error;
 				lastError = error;
@@ -401,16 +472,63 @@ export default function (pi: ExtensionAPI) {
 		}
 		const buffer = await readFile(filePath);
 		form.set(fileField, new Blob([buffer]), fileName);
-		const response = await fetch(`https://api.telegram.org/bot${config.botToken}/${method}`, {
-			method: "POST",
-			body: form,
-			signal: options?.signal,
-		});
-		const data = (await response.json()) as TelegramApiResponse<TResponse>;
-		if (!data.ok || data.result === undefined) {
-			throw new Error(data.description || `Telegram API ${method} failed`);
+		// Local patch: same retry policy as callTelegram. Previously attachment
+		// uploads were single-shot, so one 429/network blip lost the attachment.
+		const maxAttempts = 4;
+		let lastError: unknown;
+		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+			try {
+				const response = await fetch(`https://api.telegram.org/bot${config.botToken}/${method}`, {
+					method: "POST",
+					body: form,
+					signal: options?.signal,
+				});
+				const data = (await response.json()) as TelegramApiResponse<TResponse>;
+				if (data.ok && data.result !== undefined) {
+					return data.result;
+				}
+				const retryAfterMs =
+					data.error_code === 429 && typeof data.parameters?.retry_after === "number"
+						? data.parameters.retry_after * 1000
+						: undefined;
+				const retryable = data.error_code === 429 || data.error_code === undefined || response.status >= 500;
+				if (retryable && attempt < maxAttempts) {
+					lastError = new TelegramApiError(data.description || `Telegram API ${method} failed`, data.error_code, response.status);
+					await sleep(retryAfterMs ?? 500 * attempt);
+					continue;
+				}
+				throw new TelegramApiError(data.description || `Telegram API ${method} failed`, data.error_code, response.status);
+			} catch (error) {
+				if (options?.signal?.aborted) throw error;
+				lastError = error;
+				if (attempt < maxAttempts) {
+					await sleep(500 * attempt);
+					continue;
+				}
+			}
 		}
-		return data.result;
+		throw lastError instanceof Error ? lastError : new Error(String(lastError));
+	}
+
+	// Send via Telegram with markdown→HTML rendering, falling back to plain text
+	// if the API rejects the generated HTML (or it would exceed the limit).
+	async function callWithHtmlFallback<TResponse>(
+		method: string,
+		plainBody: Record<string, unknown>,
+		rawText: string,
+	): Promise<TResponse> {
+		if (htmlParsing) {
+			const html = toTelegramHtml(rawText);
+			if (html.length <= MAX_MESSAGE_LENGTH) {
+				try {
+					return await callTelegram<TResponse>(method, { ...plainBody, text: html, parse_mode: "HTML" });
+				} catch (error) {
+					if (!isTelegramBadRequest(error)) throw error;
+					htmlParsing = false;
+				}
+			}
+		}
+		return await callTelegram<TResponse>(method, plainBody);
 	}
 
 	async function downloadTelegramFile(fileId: string, suggestedName: string): Promise<string> {
@@ -461,6 +579,24 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	// Local patch: start the next queued turn, announcing dispatch failures in
+	// chat rather than letting pi swallow them (which previously stranded queued
+	// messages with only the "Queued (position N)" ack shown).
+	function dispatchNextQueuedTurn(ctx: ExtensionContext): void {
+		const nextTurn = queuedTelegramTurns[0];
+		if (!nextTurn) return;
+		startTypingLoop(ctx, nextTurn.chatId);
+		updateStatus(ctx);
+		try {
+			pi.sendUserMessage(nextTurn.content);
+		} catch (error) {
+			stopTypingLoop();
+			updateStatus(ctx);
+			const message = error instanceof Error ? error.message : String(error);
+			void sendTextReply(nextTurn.chatId, nextTurn.replyToMessageId, `Failed to forward queued message to pi: ${message}`);
+		}
+	}
+
 	function isAssistantMessage(message: AgentMessage): boolean {
 		return (message as unknown as { role?: string }).role === "assistant";
 	}
@@ -505,7 +641,7 @@ export default function (pi: ExtensionAPI) {
 			const draftId = state.draftId ?? allocateDraftId();
 			state.draftId = draftId;
 			try {
-				await callTelegram("sendMessageDraft", { chat_id: chatId, draft_id: draftId, text: truncated });
+				await callWithHtmlFallback("sendMessageDraft", { chat_id: chatId, draft_id: draftId, text: truncated }, truncated);
 				draftSupport = "supported";
 				state.mode = "draft";
 				state.lastSentText = truncated;
@@ -516,13 +652,13 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		if (state.messageId === undefined) {
-			const sent = await callTelegram<TelegramSentMessage>("sendMessage", { chat_id: chatId, text: truncated });
+			const sent = await callWithHtmlFallback<TelegramSentMessage>("sendMessage", { chat_id: chatId, text: truncated }, truncated);
 			state.messageId = sent.message_id;
 			state.mode = "message";
 			state.lastSentText = truncated;
 			return;
 		}
-		await callTelegram("editMessageText", { chat_id: chatId, message_id: state.messageId, text: truncated });
+		await callWithHtmlFallback("editMessageText", { chat_id: chatId, message_id: state.messageId, text: truncated }, truncated);
 		state.mode = "message";
 		state.lastSentText = truncated;
 	}
@@ -553,13 +689,10 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	async function sendTextReply(chatId: number, _replyToMessageId: number, text: string): Promise<number | undefined> {
-		const chunks = chunkParagraphs(text);
+		const chunks = chunkTelegramText(text);
 		let lastMessageId: number | undefined;
 		for (const chunk of chunks) {
-			const sent = await callTelegram<TelegramSentMessage>("sendMessage", {
-				chat_id: chatId,
-				text: chunk,
-			});
+			const sent = await callWithHtmlFallback<TelegramSentMessage>("sendMessage", { chat_id: chatId, text: chunk }, chunk);
 			lastMessageId = sent.message_id;
 		}
 		return lastMessageId;
@@ -909,7 +1042,18 @@ export default function (pi: ExtensionAPI) {
 		if (ctx.isIdle() && !activeTelegramTurn) {
 			startTypingLoop(ctx, turn.chatId);
 			updateStatus(ctx);
-			pi.sendUserMessage(turn.content);
+			try {
+				pi.sendUserMessage(turn.content);
+			} catch (error) {
+				// pi swallows event-handler errors, so surface dispatch failures in
+				// chat instead of silently dropping the message.
+				const idx = queuedTelegramTurns.indexOf(turn);
+				if (idx >= 0) queuedTelegramTurns.splice(idx, 1);
+				stopTypingLoop();
+				updateStatus(ctx);
+				const message = error instanceof Error ? error.message : String(error);
+				await sendTextReply(firstMessage.chat.id, firstMessage.message_id, `Failed to forward message to pi: ${message}`);
+			}
 		} else {
 			// Local patch (2026-12-07): acknowledge queued messages. Previously a
 			// message sent mid-turn was queued silently, which felt to the user like
@@ -1005,6 +1149,12 @@ export default function (pi: ExtensionAPI) {
 				if (signal.aborted) return;
 				if (error instanceof DOMException && error.name === "AbortError") return;
 				const message = error instanceof Error ? error.message : String(error);
+				// Local patch: a 409 means another session is polling with the same
+				// token. Retrying every 3s forever just churns; stop loudly instead.
+				if (/conflict/i.test(message)) {
+					updateStatus(ctx, "conflict: another session owns this bot token");
+					return;
+				}
 				updateStatus(ctx, message);
 				await new Promise((resolve) => setTimeout(resolve, 3000));
 				updateStatus(ctx);
@@ -1207,6 +1357,11 @@ export default function (pi: ExtensionAPI) {
 		if (assistant.stopReason === "error") {
 			await clearPreview(turn.chatId);
 			await sendTextReply(turn.chatId, turn.replyToMessageId, assistant.errorMessage || "Telegram bridge: pi failed while processing the request.");
+			// Local patch: don't strand queued messages after a failed turn — try the
+			// next one so the queue drains instead of hanging forever.
+			if (queuedTelegramTurns.length > 0 && !preserveQueuedTurnsAsHistory) {
+				dispatchNextQueuedTurn(ctx);
+			}
 			return;
 		}
 
@@ -1246,10 +1401,7 @@ export default function (pi: ExtensionAPI) {
 		await sendQueuedAttachments(turn);
 
 		if (queuedTelegramTurns.length > 0 && !preserveQueuedTurnsAsHistory) {
-			const nextTurn = queuedTelegramTurns[0];
-			startTypingLoop(ctx, nextTurn.chatId);
-			updateStatus(ctx);
-			pi.sendUserMessage(nextTurn.content);
+			dispatchNextQueuedTurn(ctx);
 		}
 	});
 }

@@ -1,4 +1,6 @@
-# pi-telegram
+# pi-telegram (fork)
+
+> Fork of [badlogic/pi-telegram](https://github.com/badlogic/pi-telegram) maintained by Rob. Local changes are committed to this repo; see "Fork changes" at the bottom.
 
 ![pi-telegram screenshot](screenshot.png)
 
@@ -11,13 +13,13 @@ Telegram DM bridge for pi.
 From git:
 
 ```bash
-pi install git:github.com/badlogic/pi-telegram
+pi install git:github.com/RobWasley/pi-telegram
 ```
 
 Or for a single run:
 
 ```bash
-pi -e git:github.com/badlogic/pi-telegram
+pi -e git:github.com/RobWasley/pi-telegram
 ```
 
 ## Configure
@@ -129,10 +131,23 @@ It tries Telegram draft streaming first with `sendMessageDraft`. If that is not 
 
 ## Notes
 
-- Only one pi session should be connected to the bot at a time
+- Only one pi session should be connected to the bot at a time (a second session triggers a 409 conflict, which the bridge now reports and stops polling on)
 - Replies are sent as normal Telegram messages, not quote-replies
-- Long replies are split below Telegram's 4096 character limit
+- Long replies are split below Telegram's 4096 character limit, at paragraph boundaries and never inside fenced code blocks
+- Replies are rendered as Telegram HTML (bold, italic, code blocks, links, headings→bold); if Telegram rejects the HTML the bridge falls back to plain text for the session
 - Outbound files are sent via `telegram_attach`
+
+## Fork changes (vs badlogic/pi-telegram)
+
+- Auto-connect on `session_start` when configured (needed for headless resident sessions; also makes `/new` re-attach)
+- `/new` command from Telegram (via a `tg-new-session` command wrapper — event contexts have no `newSession`)
+- Queued messages acknowledged with position instead of silently queued
+- Retries on transient Telegram API failures (429 honours `retry_after`), for both text and attachment uploads, so replies/attachments aren't lost to a blip
+- Typing indicator waits out its ~5s TTL before the final reply lands
+- Queued messages are no longer stranded after a failed turn or a dispatch failure (failures are announced in chat)
+- Markdown rendered as Telegram HTML with plain-text fallback
+- Fence-aware long-message splitting
+- 409 getUpdates conflict detected and reported instead of retry-looping
 
 ## License
 
