@@ -195,8 +195,6 @@ interface QueuedAttachment {
 }
 
 interface TelegramPreviewState {
-	mode: "draft" | "message";
-	draftId?: number;
 	messageId?: number;
 	replyToMessageId?: number;
 	pendingText: string;
@@ -215,7 +213,6 @@ const TELEGRAM_PREFIX = "[telegram]";
 const MAX_MESSAGE_LENGTH = 4096;
 const MAX_ATTACHMENTS_PER_TURN = 10;
 const PREVIEW_THROTTLE_MS = 750;
-const TELEGRAM_DRAFT_ID_MAX = 2_147_483_647;
 const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
 // Local patch: inbound attachments are kept for a week, then swept on session start.
 const TEMP_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -428,17 +425,10 @@ export default function (pi: ExtensionAPI) {
 	let preserveQueuedTurnsAsHistory = false;
 	let setupInProgress = false;
 	let previewState: TelegramPreviewState | undefined;
-	let draftSupport: "unknown" | "supported" | "unsupported" = "unknown";
 	// Local patch: render markdown as Telegram HTML; set false permanently after
 	// the API rejects our HTML once (400) and fall back to plain text.
 	let htmlParsing = true;
-	let nextDraftId = 0;
 	const mediaGroups = new Map<string, TelegramMediaGroupState>();
-
-	function allocateDraftId(): number {
-		nextDraftId = nextDraftId >= TELEGRAM_DRAFT_ID_MAX ? 1 : nextDraftId + 1;
-		return nextDraftId;
-	}
 
 	function updateStatus(ctx: ExtensionContext, error?: string): void {
 		const theme = ctx.ui.theme;
@@ -710,9 +700,12 @@ export default function (pi: ExtensionAPI) {
 			state.flushTimer = undefined;
 		}
 		previewState = undefined;
-		if (state.mode === "draft" && state.draftId !== undefined) {
+		// Local patch: the streaming preview is a real message now (editMessageText
+		// transport), so dropping it means deleting it — otherwise an aborted or
+		// errored turn would leave a truncated fragment sitting in the chat.
+		if (state.messageId !== undefined) {
 			try {
-				await callTelegram("sendMessageDraft", { chat_id: chatId, draft_id: state.draftId, text: "" });
+				await callTelegram("deleteMessage", { chat_id: chatId, message_id: state.messageId });
 			} catch {
 				// ignore
 			}
@@ -727,29 +720,28 @@ export default function (pi: ExtensionAPI) {
 		if (!text || text === state.lastSentText) return;
 		const truncated = text.length > MAX_MESSAGE_LENGTH ? text.slice(0, MAX_MESSAGE_LENGTH) : text;
 
-		if (draftSupport !== "unsupported") {
-			const draftId = state.draftId ?? allocateDraftId();
-			state.draftId = draftId;
-			try {
-				await callWithHtmlFallback("sendMessageDraft", { chat_id: chatId, draft_id: draftId, text: truncated }, truncated);
-				draftSupport = "supported";
-				state.mode = "draft";
-				state.lastSentText = truncated;
-				return;
-			} catch {
-				draftSupport = "unsupported";
-			}
-		}
-
 		if (state.messageId === undefined) {
-			const sent = await callWithHtmlFallback<TelegramSentMessage>("sendMessage", { chat_id: chatId, text: truncated }, truncated);
-			state.messageId = sent.message_id;
-			state.mode = "message";
-			state.lastSentText = truncated;
-			return;
+			// First flush: send the preview message, quote-replying the user's
+			// message so the streamed reply (which becomes the final one) is
+			// threaded under what it answers.
+			const reply = state.replyToMessageId;
+			const body: Record<string, unknown> = { chat_id: chatId, text: truncated };
+			if (reply && reply > 0) body.reply_to_message_id = reply;
+			try {
+				const sent = await callWithHtmlFallback<TelegramSentMessage>("sendMessage", body, truncated);
+				state.messageId = sent.message_id;
+			} catch (error) {
+				// The quoted message may have been deleted; retry unquoted.
+				if (reply && reply > 0 && isTelegramBadRequest(error)) {
+					const sent = await callWithHtmlFallback<TelegramSentMessage>("sendMessage", { chat_id: chatId, text: truncated }, truncated);
+					state.messageId = sent.message_id;
+				} else {
+					throw error;
+				}
+			}
+		} else {
+			await callWithHtmlFallback("editMessageText", { chat_id: chatId, message_id: state.messageId, text: truncated }, truncated);
 		}
-		await callWithHtmlFallback("editMessageText", { chat_id: chatId, message_id: state.messageId, text: truncated }, truncated);
-		state.mode = "message";
 		state.lastSentText = truncated;
 	}
 
@@ -769,15 +761,8 @@ export default function (pi: ExtensionAPI) {
 			await clearPreview(chatId);
 			return false;
 		}
-		if (state.mode === "draft") {
-			await callWithHtmlFallback<TelegramSentMessage>(
-				"sendMessage",
-				{ chat_id: chatId, text: finalText, ...(state.replyToMessageId ? { reply_to_message_id: state.replyToMessageId } : {}) },
-				finalText,
-			);
-			await clearPreview(chatId);
-			return true;
-		}
+		// Message transport: flushPreview already sent/edited the preview message to
+		// the final text, so that message IS the reply. Just stop tracking it.
 		previewState = undefined;
 		return state.messageId !== undefined;
 	}
@@ -1432,7 +1417,7 @@ export default function (pi: ExtensionAPI) {
 			const nextTurn = queuedTelegramTurns.shift();
 			if (nextTurn) {
 				activeTelegramTurn = { ...nextTurn };
-				previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", replyToMessageId: nextTurn.replyToMessageId, pendingText: "", lastSentText: "" };
+				previewState = { replyToMessageId: nextTurn.replyToMessageId, pendingText: "", lastSentText: "" };
 				startTypingLoop(ctx);
 			}
 		}
@@ -1451,13 +1436,13 @@ export default function (pi: ExtensionAPI) {
 				updateStatus(ctx, `finalize failed: ${message}`);
 			}
 		}
-			previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", replyToMessageId: activeTelegramTurn.replyToMessageId, pendingText: "", lastSentText: "" };
+		previewState = { replyToMessageId: activeTelegramTurn.replyToMessageId, pendingText: "", lastSentText: "" };
 	});
 
 	pi.on("message_update", async (event, _ctx) => {
 		if (!activeTelegramTurn || !isAssistantMessage(event.message)) return;
 		if (!previewState) {
-			previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", replyToMessageId: activeTelegramTurn.replyToMessageId, pendingText: "", lastSentText: "" };
+			previewState = { replyToMessageId: activeTelegramTurn.replyToMessageId, pendingText: "", lastSentText: "" };
 		}
 		previewState.pendingText = getMessageText(event.message);
 		schedulePreviewFlush(activeTelegramTurn.chatId);

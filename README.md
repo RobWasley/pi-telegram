@@ -125,9 +125,7 @@ If you send more Telegram messages while pi is busy, they are queued and process
 
 ## Streaming
 
-The extension streams assistant text previews back to Telegram while pi is generating.
-
-It tries Telegram draft streaming first with `sendMessageDraft`. If that is not supported for your bot, it falls back to `sendMessage` plus `editMessageText`.
+The extension streams assistant text previews back to Telegram while pi is generating by sending one message and editing it in place (`editMessageText`) as tokens arrive. The final edit becomes the delivered reply, so there is no separate draft to clean up and no leftover indicator bubble.
 
 ## Notes
 
@@ -155,6 +153,7 @@ It tries Telegram draft streaming first with `sendMessageDraft`. If that is not 
 - `/new` and `/compact` abort an active turn and proceed instead of refusing while busy
 - Edited messages ignored; unauthorised senders silently dropped; no auto-pairing via `/help`
 - 7-day retention sweep for inbound attachments
+- Streaming uses `editMessageText` only. The old `sendMessageDraft` path was removed: its draft was never properly cleared (it passed a non-existent `draft_id` and "cleared" with an empty draft), which left a "…" bubble under delivered replies. The streamed message is also now quote-reply threaded, and long (>4096) replies no longer leave a truncated fragment behind
 
 ## License
 
