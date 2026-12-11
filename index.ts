@@ -1,4 +1,4 @@
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { homedir } from "node:os";
 
@@ -155,6 +155,7 @@ interface TelegramMessage {
 	voice?: TelegramVoice;
 	animation?: TelegramAnimation;
 	sticker?: TelegramSticker;
+	reply_to_message?: TelegramMessage;
 }
 
 interface TelegramUpdate {
@@ -197,6 +198,7 @@ interface TelegramPreviewState {
 	mode: "draft" | "message";
 	draftId?: number;
 	messageId?: number;
+	replyToMessageId?: number;
 	pendingText: string;
 	lastSentText: string;
 	flushTimer?: ReturnType<typeof setTimeout>;
@@ -215,6 +217,26 @@ const MAX_ATTACHMENTS_PER_TURN = 10;
 const PREVIEW_THROTTLE_MS = 750;
 const TELEGRAM_DRAFT_ID_MAX = 2_147_483_647;
 const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
+// Local patch: inbound attachments are kept for a week, then swept on session start.
+const TEMP_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+async function sweepTempDirectory(): Promise<void> {
+	try {
+		const entries = await readdir(TEMP_DIR, { withFileTypes: true });
+		const cutoff = Date.now() - TEMP_RETENTION_MS;
+		for (const entry of entries) {
+			if (!entry.isFile()) continue;
+			try {
+				const stats = await stat(join(TEMP_DIR, entry.name));
+				if (stats.mtimeMs < cutoff) await unlink(join(TEMP_DIR, entry.name));
+			} catch {
+				// ignore per-file errors
+			}
+		}
+	} catch {
+		// directory missing or unreadable; nothing to sweep
+	}
+}
 // Telegram keeps the "typing…" indicator up for ~5s after each sendChatAction.
 const TYPING_ACTION_TTL_MS = 5000;
 
@@ -524,7 +546,11 @@ export default function (pi: ExtensionAPI) {
 					return await callTelegram<TResponse>(method, { ...plainBody, text: html, parse_mode: "HTML" });
 				} catch (error) {
 					if (!isTelegramBadRequest(error)) throw error;
-					htmlParsing = false;
+					// A 400 about the reply target (deleted message) is not a
+					// rendering problem — don't disable HTML for it.
+					if (!/repl|message_id/i.test(error instanceof Error ? error.message : "")) {
+						htmlParsing = false;
+					}
 				}
 			}
 		}
@@ -599,6 +625,27 @@ export default function (pi: ExtensionAPI) {
 
 	function isAssistantMessage(message: AgentMessage): boolean {
 		return (message as unknown as { role?: string }).role === "assistant";
+	}
+
+	// Local patch: /new and /compact used to refuse while busy ("send stop
+	// first"). Now they abort the active turn and wait for it to finish.
+	async function abortAndAwaitIdle(ctx: ExtensionContext, chatId: number, replyToMessageId: number, busyMessage: string): Promise<boolean> {
+		if (ctx.isIdle()) return true;
+		if (!currentAbort) {
+			await sendTextReply(chatId, replyToMessageId, "pi is busy but there is no active turn to abort; try again shortly.");
+			return false;
+		}
+		await sendTextReply(chatId, replyToMessageId, busyMessage);
+		currentAbort();
+		const deadline = Date.now() + 20000;
+		while (!ctx.isIdle() && Date.now() < deadline) {
+			await sleep(250);
+		}
+		if (!ctx.isIdle()) {
+			await sendTextReply(chatId, replyToMessageId, "Turn didn't finish after abort; try again.");
+			return false;
+		}
+		return true;
 	}
 
 	function getMessageText(message: AgentMessage): string {
@@ -680,7 +727,11 @@ export default function (pi: ExtensionAPI) {
 			return false;
 		}
 		if (state.mode === "draft") {
-			await callTelegram<TelegramSentMessage>("sendMessage", { chat_id: chatId, text: finalText });
+			await callWithHtmlFallback<TelegramSentMessage>(
+				"sendMessage",
+				{ chat_id: chatId, text: finalText, ...(state.replyToMessageId ? { reply_to_message_id: state.replyToMessageId } : {}) },
+				finalText,
+			);
 			await clearPreview(chatId);
 			return true;
 		}
@@ -688,12 +739,26 @@ export default function (pi: ExtensionAPI) {
 		return state.messageId !== undefined;
 	}
 
-	async function sendTextReply(chatId: number, _replyToMessageId: number, text: string): Promise<number | undefined> {
+	async function sendTextReply(chatId: number, replyToMessageId: number, text: string): Promise<number | undefined> {
 		const chunks = chunkTelegramText(text);
 		let lastMessageId: number | undefined;
-		for (const chunk of chunks) {
-			const sent = await callWithHtmlFallback<TelegramSentMessage>("sendMessage", { chat_id: chatId, text: chunk }, chunk);
-			lastMessageId = sent.message_id;
+		for (const [index, chunk] of chunks.entries()) {
+			// Quote only the first chunk so multi-part replies don't repeat it.
+			const withReply = index === 0 && replyToMessageId > 0;
+			const body: Record<string, unknown> = { chat_id: chatId, text: chunk };
+			if (withReply) body.reply_to_message_id = replyToMessageId;
+			try {
+				const sent = await callWithHtmlFallback<TelegramSentMessage>("sendMessage", body, chunk);
+				lastMessageId = sent.message_id;
+			} catch (error) {
+				// The quoted message may have been deleted; retry unquoted.
+				if (withReply && isTelegramBadRequest(error)) {
+					const sent = await callWithHtmlFallback<TelegramSentMessage>("sendMessage", { chat_id: chatId, text: chunk }, chunk);
+					lastMessageId = sent.message_id;
+				} else {
+					throw error;
+				}
+			}
 		}
 		return lastMessageId;
 	}
@@ -883,6 +948,13 @@ export default function (pi: ExtensionAPI) {
 			prompt += `\n\nCurrent Telegram message:`;
 		}
 
+		// Local patch: forward quoted-reply context so "yes, do that" style
+		// replies to an earlier message make sense.
+		const quotedText = (firstMessage.reply_to_message?.text || firstMessage.reply_to_message?.caption || "").trim();
+		if (quotedText) {
+			prompt += `\n\nThe user is replying to this earlier message:\n> ${quotedText.slice(0, 1000)}`;
+		}
+
 		if (rawText.length > 0) {
 			prompt += historyTurns.length > 0 ? `\n${rawText}` : ` ${rawText}`;
 		}
@@ -936,8 +1008,7 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		if (lower === "/compact") {
-			if (!ctx.isIdle()) {
-				await sendTextReply(firstMessage.chat.id, firstMessage.message_id, "Cannot compact while pi is busy. Send \"stop\" first.");
+			if (!(await abortAndAwaitIdle(ctx, firstMessage.chat.id, firstMessage.message_id, "Aborting current turn, then compacting\u2026"))) {
 				return;
 			}
 			ctx.compact({
@@ -957,8 +1028,7 @@ export default function (pi: ExtensionAPI) {
 		// for the old extension instance, then session_start (reason "new") for the
 		// replacement; the auto-connect patch above re-establishes the bridge there.
 		if (lower === "/new") {
-			if (!ctx.isIdle()) {
-				await sendTextReply(firstMessage.chat.id, firstMessage.message_id, "Cannot start a new session while pi is busy. Send \"stop\" first.");
+			if (!(await abortAndAwaitIdle(ctx, firstMessage.chat.id, firstMessage.message_id, "Aborting current turn, then starting a new session\u2026"))) {
 				return;
 			}
 			await sendTextReply(firstMessage.chat.id, firstMessage.message_id, "Starting a new session\u2026");
@@ -1027,11 +1097,9 @@ export default function (pi: ExtensionAPI) {
 				firstMessage.message_id,
 				`Send me a message and I will forward it to pi. Commands: /status, /compact, /new, stop.`,
 			);
-			if (config.allowedUserId === undefined && firstMessage.from) {
-				config.allowedUserId = firstMessage.from.id;
-				await writeConfig(config);
-				updateStatus(ctx);
-			}
+			// Local patch: no auto-pairing here. Pairing (if ever needed) happens
+			// on first contact in handleUpdate; /help must not hand the bridge to
+			// whoever types first.
 			return;
 		}
 
@@ -1088,7 +1156,9 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	async function handleUpdate(update: TelegramUpdate, ctx: ExtensionContext): Promise<void> {
-		const message = update.message || update.edited_message;
+		// Local patch: ignore edits. Re-processing an edited old message as a new
+		// turn caused duplicate agent runs.
+		const message = update.message;
 		if (!message || message.chat.type !== "private" || !message.from || message.from.is_bot) return;
 
 		if (config.allowedUserId === undefined) {
@@ -1098,10 +1168,9 @@ export default function (pi: ExtensionAPI) {
 			await sendTextReply(message.chat.id, message.message_id, "Telegram bridge paired with this account.");
 		}
 
-		if (message.from.id !== config.allowedUserId) {
-			await sendTextReply(message.chat.id, message.message_id, "This bot is not authorized for your account.");
-			return;
-		}
+		// Local patch: silently drop unauthorised senders — don't confirm the bot
+		// exists to strangers.
+		if (message.from.id !== config.allowedUserId) return;
 
 		await handleAuthorizedTelegramMessage(message, ctx);
 	}
@@ -1136,7 +1205,7 @@ export default function (pi: ExtensionAPI) {
 						offset: config.lastUpdateId !== undefined ? config.lastUpdateId + 1 : undefined,
 						limit: 10,
 						timeout: 30,
-						allowed_updates: ["message", "edited_message"],
+						allowed_updates: ["message"],
 					},
 					{ signal },
 				);
@@ -1171,6 +1240,17 @@ export default function (pi: ExtensionAPI) {
 			updateStatus(ctx);
 		});
 		updateStatus(ctx);
+		// Local patch: publish the command menu so commands appear in Telegram's
+		// native UI. Best effort — failure here must not block the bridge.
+		void callTelegram("setMyCommands", {
+			commands: [
+				{ command: "status", description: "Session usage, cost and context" },
+				{ command: "compact", description: "Compact the session history" },
+				{ command: "new", description: "Start a new session" },
+				{ command: "stop", description: "Abort the current turn" },
+				{ command: "help", description: "Show help" },
+			],
+		}).catch(() => undefined);
 	}
 
 	pi.registerTool({
@@ -1261,6 +1341,8 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		config = await readConfig();
 		await mkdir(TEMP_DIR, { recursive: true });
+		// Local patch: sweep inbound attachments older than the retention window.
+		void sweepTempDirectory();
 		updateStatus(ctx);
 		// Local patch (2026-12-07): auto-connect when configured, so headless
 		// resident sessions (systemd/tmux) pick the bridge up without /telegram-connect.
@@ -1305,7 +1387,7 @@ export default function (pi: ExtensionAPI) {
 			const nextTurn = queuedTelegramTurns.shift();
 			if (nextTurn) {
 				activeTelegramTurn = { ...nextTurn };
-				previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", pendingText: "", lastSentText: "" };
+				previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", replyToMessageId: nextTurn.replyToMessageId, pendingText: "", lastSentText: "" };
 				startTypingLoop(ctx);
 			}
 		}
@@ -1324,13 +1406,13 @@ export default function (pi: ExtensionAPI) {
 				updateStatus(ctx, `finalize failed: ${message}`);
 			}
 		}
-		previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", pendingText: "", lastSentText: "" };
+			previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", replyToMessageId: activeTelegramTurn.replyToMessageId, pendingText: "", lastSentText: "" };
 	});
 
 	pi.on("message_update", async (event, _ctx) => {
 		if (!activeTelegramTurn || !isAssistantMessage(event.message)) return;
 		if (!previewState) {
-			previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", pendingText: "", lastSentText: "" };
+			previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", replyToMessageId: activeTelegramTurn.replyToMessageId, pendingText: "", lastSentText: "" };
 		}
 		previewState.pendingText = getMessageText(event.message);
 		schedulePreviewFlush(activeTelegramTurn.chatId);

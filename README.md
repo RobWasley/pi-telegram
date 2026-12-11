@@ -132,8 +132,10 @@ It tries Telegram draft streaming first with `sendMessageDraft`. If that is not 
 ## Notes
 
 - Only one pi session should be connected to the bot at a time (a second session triggers a 409 conflict, which the bridge now reports and stops polling on)
-- Replies are sent as normal Telegram messages, not quote-replies
+- Replies quote-reply your message (only the first chunk of a multi-part reply, to keep it quiet)
 - Long replies are split below Telegram's 4096 character limit, at paragraph boundaries and never inside fenced code blocks
+- Inbound attachments are kept for 7 days, then swept on session start
+- Edited Telegram messages are ignored; unauthorised senders get silence, not a reply
 - Replies are rendered as Telegram HTML (bold, italic, code blocks, links, headings→bold); if Telegram rejects the HTML the bridge falls back to plain text for the session
 - Outbound files are sent via `telegram_attach`
 
@@ -148,6 +150,11 @@ It tries Telegram draft streaming first with `sendMessageDraft`. If that is not 
 - Markdown rendered as Telegram HTML with plain-text fallback
 - Fence-aware long-message splitting
 - 409 getUpdates conflict detected and reported instead of retry-looping
+- Native Telegram command menu (`setMyCommands` at connect)
+- Quote-replies on outgoing messages (with fallback if the quoted message was deleted); quoted-reply context forwarded into the prompt
+- `/new` and `/compact` abort an active turn and proceed instead of refusing while busy
+- Edited messages ignored; unauthorised senders silently dropped; no auto-pairing via `/help`
+- 7-day retention sweep for inbound attachments
 
 ## License
 
