@@ -1127,8 +1127,13 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (usage) {
 				const contextWindow = usage.contextWindow ?? ctx.model?.contextWindow ?? 0;
-				const percent = usage.percent !== null ? `${usage.percent.toFixed(1)}%` : "?";
-				lines.push(`Context: ${percent}/${formatTokens(contextWindow)}`);
+				if (usage.tokens === null || usage.percent === null) {
+					// Right after compaction: the window is known, current tokens are not.
+					lines.push(`Context: unknown until next response (window ${formatTokens(contextWindow)})`);
+				} else {
+					const remaining = Math.max(0, contextWindow - usage.tokens);
+					lines.push(`Context: ${formatTokens(usage.tokens)} / ${formatTokens(contextWindow)} (${usage.percent.toFixed(1)}%) — ${formatTokens(remaining)} left`);
+				}
 			} else {
 				lines.push("Context: unknown");
 			}
@@ -1139,36 +1144,11 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
-		// Local patch: /context — a focused view of how full the model context is
-		// right now. /status folds this into a single line; this spells it out.
-		// Numbers come from pi's own getContextUsage(), so they match the TUI meter.
-		if (lower === "/context") {
-			const usage = ctx.getContextUsage();
-			const lines: string[] = ["📊 Context usage"];
-			if (!usage) {
-				lines.push("Unknown — no estimate yet. Send a message and try again.");
-			} else {
-				const contextWindow = usage.contextWindow ?? ctx.model?.contextWindow ?? 0;
-				if (usage.tokens === null || usage.percent === null) {
-					// Right after compaction: the window is known, current tokens are not.
-					lines.push(`Tokens: unknown until the next response (window: ${formatTokens(contextWindow)})`);
-				} else {
-					lines.push(`Tokens: ${formatTokens(usage.tokens)} / ${formatTokens(contextWindow)} (${usage.percent.toFixed(1)}%)`);
-					lines.push(`Remaining: ${formatTokens(Math.max(0, contextWindow - usage.tokens))}`);
-				}
-				if (ctx.model) {
-					lines.push(`Model: ${ctx.model.provider}/${ctx.model.id}`);
-				}
-			}
-			await sendTextReply(firstMessage.chat.id, firstMessage.message_id, lines.join("\n"));
-			return;
-		}
-
 		if (lower === "/help" || lower === "/start") {
 			await sendTextReply(
 				firstMessage.chat.id,
 				firstMessage.message_id,
-				`Send me a message and I will forward it to pi. Commands: /status, /context, /compact, /new, stop.`,
+				`Send me a message and I will forward it to pi. Commands: /status, /compact, /new, stop.`,
 			);
 			// Local patch: no auto-pairing here. Pairing (if ever needed) happens
 			// on first contact in handleUpdate; /help must not hand the bridge to
@@ -1321,7 +1301,6 @@ export default function (pi: ExtensionAPI) {
 		void callTelegram("setMyCommands", {
 			commands: [
 				{ command: "status", description: "Session usage, cost and context" },
-				{ command: "context", description: "Context window usage" },
 				{ command: "compact", description: "Compact the session history" },
 				{ command: "new", description: "Start a new session" },
 				{ command: "stop", description: "Abort the current turn" },
