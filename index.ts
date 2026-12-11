@@ -220,6 +220,35 @@ const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
 // Local patch: inbound attachments are kept for a week, then swept on session start.
 const TEMP_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
+// Local patch: every /new orphans the old session's .jsonl forever. Sweep on
+// session_start, keeping the newest SESSION_RETENTION_COUNT files (filenames
+// are timestamp-prefixed, so lexical order is chronological). Scoped to the
+// bridge's own session dir via ctx.sessionManager.getSessionDir() — other
+// projects' sessions are never touched.
+const SESSION_RETENTION_COUNT = 10;
+
+async function sweepOldSessions(sessionDir: string, currentFile: string | undefined): Promise<void> {
+	try {
+		const entries = await readdir(sessionDir, { withFileTypes: true });
+		const files = entries
+			.filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
+			.map((entry) => entry.name)
+			.sort();
+		const keep = new Set(files.slice(-SESSION_RETENTION_COUNT));
+		if (currentFile) keep.add(basename(currentFile));
+		for (const name of files) {
+			if (keep.has(name)) continue;
+			try {
+				await unlink(join(sessionDir, name));
+			} catch {
+				// ignore per-file errors
+			}
+		}
+	} catch {
+		// session dir missing or unreadable; nothing to sweep
+	}
+}
+
 async function sweepTempDirectory(): Promise<void> {
 	try {
 		const entries = await readdir(TEMP_DIR, { withFileTypes: true });
@@ -1341,8 +1370,10 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		config = await readConfig();
 		await mkdir(TEMP_DIR, { recursive: true });
-		// Local patch: sweep inbound attachments older than the retention window.
+		// Local patch: sweep inbound attachments older than the retention window,
+		// and orphaned session files beyond the retention count.
 		void sweepTempDirectory();
+		void sweepOldSessions(ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionFile());
 		updateStatus(ctx);
 		// Local patch (2026-12-07): auto-connect when configured, so headless
 		// resident sessions (systemd/tmux) pick the bridge up without /telegram-connect.
